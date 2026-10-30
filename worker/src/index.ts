@@ -5,6 +5,7 @@ import { PvpError, battle, opponents, putMe, rankings } from './pvp';
 import { LobbyChat, chatConnect } from './chat';
 import { PressError, interviewSpec, newsSpec, type Spec } from './press';
 import { adviceSpec } from './advice';
+import { MAY_USAGE_ID, maySpec, type MayOut } from './may';
 import { saveRoute } from './save';
 import { REPLACED_MSG, ensureKicks, kickOthers, wasKicked } from './kick';
 
@@ -19,6 +20,7 @@ export interface Env {
   AI_BUDGET_USD?: string; // 전체 누적 사용액 상한 (달러) — 넘으면 Claude 를 부르지 않는다
   AI_DAILY_CALLS?: string; // 한 사람 하루 AI 호출 한도
   AI_DAILY_USD?: string; // 하루(UTC) 모든 사용자 합계 지출 상한 (달러) — 언론 글(뉴스 · 인터뷰)의 폭주 막기. 없으면 5
+  MAY_DAILY_USD?: string; // 메이 말투 변환기 하루(UTC) 지출 상한 (달러). 없으면 0.5
 }
 
 const DEFAULT_ORIGINS = ['https://web-interface.github.io', 'http://localhost:5173', 'http://127.0.0.1:5173'];
@@ -293,6 +295,12 @@ async function aiPress<T extends object>(req: Request, env: Env, make: (raw: unk
     throw e;
   }
   const g = await aiGuard(req, env, spec.maxTokens, { inTok: spec.estIn, code: 'quota', dailyUsd: true });
+  const { out, usage } = await runSpec(env, g, spec);
+  return { ...out, usage, left: g.limit - g.used - 1 };
+}
+
+/** 구조화 출력(JSON 스키마) Claude 호출 → 사용량 기록 → spec.read 로 받은 글 검사 (언론 글 · 메이 변환기 공통) */
+async function runSpec<T extends object>(env: Env, g: AiGate, spec: Spec<T>) {
   const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, timeout: 45_000, maxRetries: 1 });
   let msg: Anthropic.Message;
   try {
@@ -313,14 +321,44 @@ async function aiPress<T extends object>(req: Request, env: Env, make: (raw: unk
   if (msg.stop_reason === 'refusal') throw new HttpError(502, 'AI 가 이번 글을 쓰지 않았어요', 'ai');
   const text = msg.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('');
   try {
-    return { ...spec.read(text, msg.stop_reason), usage, left: g.limit - g.used - 1 };
+    return { out: spec.read(text, msg.stop_reason), usage };
   } catch (e) {
     if (e instanceof PressError) {
-      console.warn('[press] 받은 글을 쓰지 않음', e.message, msg.stop_reason, usage);
+      console.warn('[ai] 받은 글을 쓰지 않음', e.message, msg.stop_reason, usage);
       throw new HttpError(502, e.message, 'ai');
     }
     throw e;
   }
+}
+
+/** 메이 말투 변환기 하루(UTC) 지출 상한 기본값 (달러) — MAY_DAILY_USD 가 없을 때. Haiku 1회 ≈ $0.0003 → 약 1,500회 */
+const MAY_DAILY_USD_DEFAULT = 0.5;
+
+/**
+ * 메이 말투 변환기 (팬메이드 공개 페이지 — 로그인 없음). 전체 예산($200 크레딧 상한)은 게임과 같이 보고,
+ * 하루 지출은 변환기 몫(ai_usage user_id 0)만 따로 MAY_DAILY_USD(기본 $0.5)까지.
+ */
+async function aiMay(req: Request, env: Env) {
+  let spec: Spec<MayOut>;
+  try {
+    spec = maySpec(await pressBody(req));
+  } catch (e) {
+    if (e instanceof PressError) throw new HttpError(e.status, e.message, 'bad');
+    throw e;
+  }
+  if (!env.ANTHROPIC_API_KEY) throw new HttpError(503, '지금은 변환을 쉬고 있어요', 'quota');
+  await checkBudget(env, spec.maxTokens, spec.estIn, 'quota');
+  const day = utcDay();
+  const n = Number(env.MAY_DAILY_USD);
+  const cap = env.MAY_DAILY_USD !== undefined && env.MAY_DAILY_USD.trim() !== '' && Number.isFinite(n) ? n : MAY_DAILY_USD_DEFAULT;
+  const r = await env.DB.prepare('SELECT in_tokens AS i, out_tokens AS o FROM ai_usage WHERE user_id = ? AND day = ?')
+    .bind(MAY_USAGE_ID, day).first<{ i: number; o: number }>();
+  const p = priceOn(day);
+  if ((r?.i ?? 0) * p.in + (r?.o ?? 0) * p.out + spec.estIn * p.in + spec.maxTokens * p.out > cap)
+    throw new HttpError(503, '오늘 변환 횟수를 다 썼어요. 내일 오전 9시에 다시 열려요', 'quota');
+  const g: AiGate = { user: { id: MAY_USAGE_ID, username: 'may' }, day, limit: 0, used: 0 };
+  const { out } = await runSpec(env, g, spec);
+  return out;
 }
 
 async function health(env: Env) {
@@ -361,6 +399,11 @@ export default {
         case 'POST /ai/advice': {
           if (tooMany('ai:' + ip, 10)) throw new HttpError(429, '요청이 너무 빨라요. 잠시 뒤 다시 해 주세요', 'quota');
           return json(await aiPress(req, env, adviceSpec), 200, cors);
+        }
+        // 메이 말투 변환기 (팬메이드 공개 페이지 — 로그인 없음, 하루 지출 상한 따로)
+        case 'POST /may/translate': {
+          if (tooMany('may:' + ip, 8)) throw new HttpError(429, '조금 천천히 해 주세요. 1분에 8번까지예요', 'quota');
+          return json(await aiMay(req, env), 200, cors);
         }
         // 비동기 대전 · 순위
         case 'PUT /pvp/me': return json(await putMe(req, env.DB, await currentUser(req, env)), 200, cors);
