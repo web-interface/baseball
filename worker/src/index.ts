@@ -8,6 +8,7 @@ import { adviceSpec } from './advice';
 import { MAY_USAGE_ID, maySpec, type MayOut } from './may';
 import { saveRoute } from './save';
 import { REPLACED_MSG, ensureKicks, kickOthers, wasKicked } from './kick';
+import { zcRoute } from './zc';
 
 export { LobbyChat }; // 로비 채팅 방 (Durable Object, SQLite 저장소)
 
@@ -416,6 +417,12 @@ export default {
         // 기기 간 이어하기 — 계정별 게임 진행 저장 (save.ts — D1 표는 처음 쓸 때 스스로 만든다)
         case 'GET /save/meta': case 'GET /save': case 'PUT /save': {
           const r = await saveRoute(route, req, env.DB, await currentUser(req, env));
+          return json(r.body, r.status, cors);
+        }
+        // 좀비 도시 순위표 — 같은 계정(같은 토큰), 표는 zc_ 로 시작하는 새 표만 (zc.ts). 순위 보기는 로그인 없이도
+        case 'POST /zc/runs': case 'GET /zc/me': case 'GET /zc/rank': {
+          const zcUser = route === 'GET /zc/rank' ? await currentUser(req, env).catch(() => null) : await currentUser(req, env);
+          const r = await zcRoute(route, url, req, env.DB, zcUser);
           return json(r.body, r.status, cors);
         }
         // 로비 채팅 (WebSocket — 로그인은 연결 뒤 첫 메시지로)
